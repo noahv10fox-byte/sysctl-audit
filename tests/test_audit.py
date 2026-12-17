@@ -32,6 +32,15 @@ CLEAN_VALUES = {
     "net.ipv4.conf.all.send_redirects": "0",
     "vm.mmap_min_addr": "65536",
     "kernel.io_uring_disabled": "2",
+    "net.ipv4.conf.all.rp_filter": "1",
+    "net.ipv4.conf.all.accept_source_route": "0",
+    "net.ipv4.conf.all.secure_redirects": "0",
+    "net.ipv4.tcp_syncookies": "1",
+    "net.ipv4.icmp_echo_ignore_broadcasts": "1",
+    "net.ipv6.conf.all.accept_redirects": "0",
+    "net.ipv6.conf.all.accept_source_route": "0",
+    "kernel.kexec_load_disabled": "1",
+    "vm.unprivileged_userfaultfd": "0",
 }
 
 
@@ -42,12 +51,12 @@ def _clean_text() -> str:
 def test_clean_input_has_no_findings() -> None:
     result = audit_inputs([("hardening.conf", _clean_text())])
     assert result.sources == ("hardening.conf",)
-    assert result.setting_count == 16
+    assert result.setting_count == 25
     assert result.unknown_keys == ()
     assert result.findings == ()
     text = render_text(result)
     assert "sources: hardening.conf" in text
-    assert "settings: 16" in text
+    assert "settings: 25" in text
     assert "findings: 0 (high=0, medium=0, low=0)" in text
     assert "result: all baseline sysctl settings match in the supplied input" in text
 
@@ -79,7 +88,7 @@ custom.vendor.setting = enabled
     assert "kernel.kptr_restrict" not in missing
     assert missing["kernel.dmesg_restrict"].severity == "medium"
     assert "missing from the supplied input" in missing["kernel.dmesg_restrict"].message
-    assert len(missing) == 12
+    assert len(missing) == 21
 
 
 def test_numeric_rules_accept_boundary_and_reject_non_integers() -> None:
@@ -151,7 +160,7 @@ custom.quoted = 'value'
 def test_empty_input_reports_missing_settings() -> None:
     result = audit_inputs([("empty.conf", "\n# nothing here\n")])
     assert result.setting_count == 0
-    assert len(result.findings) == 16
+    assert len(result.findings) == 25
     assert all(f.code == "missing-setting" for f in result.findings)
 
 
@@ -173,14 +182,14 @@ def test_render_and_dict_with_findings() -> None:
     text = render_text(result)
     assert "sources: weak.conf" in text
     assert "settings: 2" in text
-    assert "findings: 15 " in text
+    assert "findings: 24 " in text
     assert "  [high] weak-setting: kernel.randomize_va_space = 0; expected 2" in text
     assert "result: review the findings above" in text
     data = result_to_dict(result)
     assert data["sources"] == ["weak.conf"]
     assert data["setting_count"] == 2
     assert data["unknown_keys"] == []
-    assert data["finding_count"] == 15
+    assert data["finding_count"] == 24
     assert data["counts"]["high"] >= 1
     first = data["findings"][0]
     assert first["code"] == "weak-setting"
@@ -197,7 +206,7 @@ def test_cli_files_json_strict_stdin_and_errors(
 
     assert main([str(clean)]) == 0
     out = capsys.readouterr().out
-    assert "settings: 16" in out
+    assert "settings: 25" in out
     assert "result: all baseline sysctl settings match in the supplied input" in out
     assert main([str(clean), "--strict"]) == 0
     capsys.readouterr()
@@ -209,7 +218,7 @@ def test_cli_files_json_strict_stdin_and_errors(
 
     assert main([str(weak), "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["finding_count"] == 16
+    assert data["finding_count"] == 25
 
     second = tmp_path / "second.conf"
     second.write_text("kernel.randomize_va_space = 2\n", encoding="utf-8")
@@ -237,4 +246,91 @@ def test_cli_files_json_strict_stdin_and_errors(
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "sysctl-audit 0.1.0"
+    assert capsys.readouterr().out.strip() == "sysctl-audit 0.2.0"
+
+
+def test_slash_keys_proc_paths_and_quoted_comments() -> None:
+    text = """\
+/proc/sys/kernel/randomize_va_space = 2
+net/ipv4/conf/all/rp_filter = 1
+custom.value = "a#b;c" # trailing comment
+"""
+    assignments = parse_assignments(text, "slash.conf")
+    assert [a.key for a in assignments] == [
+        "kernel.randomize_va_space",
+        "net.ipv4.conf.all.rp_filter",
+        "custom.value",
+    ]
+    assert assignments[2].value == "a#b;c"
+    result = audit_inputs([("slash.conf", text)])
+    assert result.unknown_keys == ("custom.value",)
+    weak = {f.key for f in result.findings if f.code == "weak-setting"}
+    assert weak == set()
+
+
+def test_invalid_key_and_bom() -> None:
+    with pytest.raises(AuditError, match="invalid key"):
+        parse_assignments("kernel bad key = 1\n", "bad.conf")
+    result = audit_inputs([("bom.conf", "\ufeffkernel.randomize_va_space = 2\n")])
+    weak = [f for f in result.findings if f.code == "weak-setting"]
+    assert weak == []
+    assert result.setting_count == 1
+
+
+def test_directory_binary_and_stdin_buffer(
+    tmp_path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conf_dir = tmp_path / "sysctl.d"
+    conf_dir.mkdir()
+    (conf_dir / "10-base.conf").write_text("kernel.randomize_va_space = 2\n", encoding="utf-8")
+    (conf_dir / "20-override.conf").write_text(
+        "kernel.randomize_va_space = 0\nkernel.kptr_restrict = 1\n", encoding="utf-8"
+    )
+    (conf_dir / "notes.txt").write_text("ignored\n", encoding="utf-8")
+    assert main([str(conf_dir), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["sources"] == [
+        str(conf_dir / "10-base.conf"),
+        str(conf_dir / "20-override.conf"),
+    ]
+    assert data["setting_count"] == 2
+    codes = {(f["code"], f["key"]) for f in data["findings"]}
+    assert ("duplicate-setting", "kernel.randomize_va_space") in codes
+    assert ("weak-setting", "kernel.randomize_va_space") in codes
+
+    assert main([str(conf_dir), "--strict"]) == 1
+    capsys.readouterr()
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    assert main([str(empty_dir)]) == 1
+    assert "contains no *.conf files" in capsys.readouterr().err
+
+    binary = tmp_path / "binary.conf"
+    binary.write_bytes(b"\xff\xfe\x00kernel.randomize_va_space = 2\n")
+    assert main([str(binary)]) == 1
+    assert "not valid UTF-8" in capsys.readouterr().err
+
+    import types
+
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        types.SimpleNamespace(buffer=io.BytesIO(b"kernel.randomize_va_space = 2\n")),
+    )
+    assert main(["-", "--json"]) == 0
+    stdin_data = json.loads(capsys.readouterr().out)
+    assert stdin_data["setting_count"] == 1
+
+
+def test_fuzz_random_sysctl_text_never_crashes() -> None:
+    import random
+
+    rng = random.Random(5150)
+    alphabet = "abc./=_#;\"' \t\n0123456789-"
+    for _ in range(300):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 220)))
+        try:
+            parse_assignments(text, "fuzz")
+        except AuditError:
+            continue

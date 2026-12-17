@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
+
+KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")
 
 
 @dataclass(frozen=True)
@@ -156,6 +159,69 @@ RULES: tuple[Rule, ...] = (
         "medium",
         "disable or restrict io_uring",
     ),
+    Rule(
+        "net.ipv4.conf.all.rp_filter",
+        _allowed("1"),
+        None,
+        "medium",
+        "enable strict reverse path filtering",
+    ),
+    Rule(
+        "net.ipv4.conf.all.accept_source_route",
+        _allowed("0"),
+        None,
+        "medium",
+        "ignore source-routed packets",
+    ),
+    Rule(
+        "net.ipv4.conf.all.secure_redirects",
+        _allowed("0"),
+        None,
+        "medium",
+        "ignore secure ICMP redirects",
+    ),
+    Rule(
+        "net.ipv4.tcp_syncookies",
+        _allowed("1"),
+        None,
+        "medium",
+        "enable SYN flood cookies",
+    ),
+    Rule(
+        "net.ipv4.icmp_echo_ignore_broadcasts",
+        _allowed("1"),
+        None,
+        "low",
+        "ignore broadcast ICMP echo requests",
+    ),
+    Rule(
+        "net.ipv6.conf.all.accept_redirects",
+        _allowed("0"),
+        None,
+        "medium",
+        "ignore IPv6 ICMP redirects",
+    ),
+    Rule(
+        "net.ipv6.conf.all.accept_source_route",
+        _allowed("0"),
+        None,
+        "medium",
+        "ignore IPv6 source-routed packets",
+    ),
+    Rule(
+        "kernel.kexec_load_disabled",
+        _allowed("1"),
+        None,
+        "medium",
+        "disable loading an alternate kernel with kexec",
+    ),
+    Rule(
+        "vm.unprivileged_userfaultfd",
+        _allowed("0"),
+        None,
+        "medium",
+        "block unprivileged userfaultfd use",
+    ),
 )
 
 RULES_BY_KEY = {rule.key: rule for rule in RULES}
@@ -165,27 +231,53 @@ class AuditError(ValueError):
     """Raised when sysctl input is not in key = value form."""
 
 
+def _strip_comment(line: str) -> str:
+    """Remove a # or ; comment that is not inside a quoted value."""
+
+    quote: str | None = None
+    for index, char in enumerate(line):
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char in "#;":
+            return line[:index].rstrip()
+    return line
+
+
+def normalize_key(key: str) -> str:
+    """Accept dotted keys, slash keys and /proc/sys paths."""
+
+    key = key.strip()
+    if key.startswith("/proc/sys/"):
+        key = key[len("/proc/sys/") :]
+    key = key.strip("/")
+    return key.replace("/", ".")
+
+
 def parse_assignments(text: str, source: str) -> list[Assignment]:
     """Parse sysctl configuration text into assignments."""
 
+    if text.startswith("\ufeff"):
+        text = text[1:]
     assignments: list[Assignment] = []
     for lineno, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
             continue
-        for marker in ("#", ";"):
-            index = line.find(marker)
-            if index != -1:
-                line = line[:index].strip()
+        line = _strip_comment(line)
         if not line:
             continue
         if "=" not in line:
             raise AuditError(f"{source}:{lineno}: expected key = value")
-        key, value = line.split("=", 1)
-        key = key.strip()
+        raw_key, value = line.split("=", 1)
+        key = normalize_key(raw_key)
         value = value.strip()
         if not key:
             raise AuditError(f"{source}:{lineno}: empty key")
+        if not KEY_RE.fullmatch(key):
+            raise AuditError(f"{source}:{lineno}: invalid key {raw_key.strip()!r}")
         if not value:
             raise AuditError(f"{source}:{lineno}: empty value for {key}")
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":

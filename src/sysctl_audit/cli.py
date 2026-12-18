@@ -6,10 +6,21 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
 from .audit import AuditError, audit_inputs, render_text, result_to_dict
+from .gate import (
+    GateError,
+    add_ci_options,
+    build_sarif,
+    emit_format,
+    finalize,
+    suppression_line,
+)
+
+TOOL = "sysctl-audit"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -24,11 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="sysctl config files, a directory of *.conf files, or - for standard input",
     )
     parser.add_argument("--json", action="store_true", help="emit the audit as JSON")
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="exit with code 1 when the input has findings",
-    )
+    add_ci_options(parser, "exit with code 1 when the input has findings")
     return parser
 
 
@@ -91,12 +98,52 @@ def main(argv: Sequence[str] | None = None) -> int:
     except AuditError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if args.json:
-        print(json.dumps(result_to_dict(result), indent=2))
-    else:
-        print(render_text(result))
-    if had_error:
+
+    source_label = result.sources[0] if len(result.sources) == 1 else "sysctl"
+    records = [
+        {
+            "path": source_label,
+            "line": 1,
+            "code": finding.code,
+            "severity": finding.severity,
+            "message": f"{finding.key}: {finding.message}",
+        }
+        for finding in result.findings
+    ]
+    try:
+        outcome = finalize(records, args, tool=TOOL, version=__version__)
+    except GateError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 1
-    if args.strict and result.findings:
+    kept = tuple(
+        finding for index, finding in enumerate(result.findings) if index in outcome.kept_ids
+    )
+    filtered = replace(result, findings=kept)
+
+    fmt = emit_format(args)
+    if fmt == "sarif":
+        print(
+            json.dumps(
+                build_sarif(
+                    TOOL, __version__, outcome.kept, suppressed_count=len(outcome.suppressed)
+                ),
+                indent=2,
+            )
+        )
+    elif fmt == "json":
+        payload: dict[str, object] = result_to_dict(filtered)
+        if outcome.suppressed:
+            payload["suppressed_count"] = len(outcome.suppressed)
+        print(json.dumps(payload, indent=2))
+    else:
+        print(render_text(filtered))
+        if outcome.suppressed:
+            print(suppression_line(outcome))
+
+    if had_error or outcome.should_fail():
         return 1
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

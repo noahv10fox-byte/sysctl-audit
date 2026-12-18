@@ -303,6 +303,20 @@ def audit_inputs(inputs: list[tuple[str, str]]) -> AuditResult:
         for assignment in parse_assignments(text, source):
             previous = values.get(assignment.key)
             if previous is not None and previous != assignment.value:
+                previous_source = locations[assignment.key].rsplit(":", 1)[0]
+                if previous_source != source:
+                    duplicate_findings.append(
+                        Finding(
+                            severity="medium",
+                            code="conflicting-source",
+                            key=assignment.key,
+                            message=(
+                                f"{assignment.key} differs between {previous_source} "
+                                f"({previous!r}) and {source} ({assignment.value!r}); "
+                                "the last value is used"
+                            ),
+                        )
+                    )
                 duplicate_findings.append(
                     Finding(
                         severity="low",

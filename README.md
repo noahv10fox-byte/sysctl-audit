@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `sysctl-audit` reads `sysctl.conf`/`sysctl.d` files offline and compares them
 with a 25-setting Linux hardening baseline (kernel, memory, filesystem and
@@ -68,7 +68,7 @@ cat 99-hardening.conf | sysctl-audit - --json
   `finding_count`, `counts` and `findings` with severity, code, key and
   message.
 
-## Baseline
+## Hardening baseline
 
 - **Kernel**: `randomize_va_space=2` (`high`), `kptr_restrict` 1 or 2 and
   `unprivileged_bpf_disabled` 1 or 2 (`high`), `dmesg_restrict=1`,
@@ -85,6 +85,32 @@ cat 99-hardening.conf | sysctl-audit - --json
 - Numeric minimum rules (`perf_event_paranoid >= 2`, `mmap_min_addr >= 65536`)
   reject non-integers as weak. Comments, `key = value`, quoted values and
   duplicate detection work as shown above.
+
+## CI integration (0.3.0)
+
+The audit can run as a CI gate:
+
+```sh
+# SARIF 2.1.0 for code scanning dashboards
+sysctl-audit demo.conf --format sarif > sysctl-audit.sarif
+
+# Gate only on high findings, hide low findings from reports
+sysctl-audit demo.conf --fail-on high --min-severity medium
+
+# Accept current findings, then fail only on new ones
+sysctl-audit demo.conf --write-baseline baseline.json
+sysctl-audit demo.conf --baseline baseline.json --fail-on medium
+
+# Suppress accepted findings with a code and an optional path glob
+printf 'weak-setting sysctl.d/*\n' > .auditignore
+sysctl-audit demo.conf --ignore .auditignore --fail-on high
+```
+
+`--fail-on` accepts `none`, `low`, `medium` or `high`; `--strict` still means
+"fail on any finding". `--format` accepts `text`, `json` or `sarif`, and
+`--json` remains an alias for JSON. Baseline files store stable fingerprints
+built from the rule code and message, not line numbers. `.auditignore` lines
+use `<code> [path-glob]` and `#` comments.
 
 ## Limits
 
@@ -106,6 +132,9 @@ cat 99-hardening.conf | sysctl-audit - --json
   strings).
 - `sysctl` files are decoded as strict UTF-8 with optional BOM; binary files
   are rejected. There is no size limit and no directory recursion.
+
+- - A finding has no per-file location once inputs are merged; SARIF uses the
+  input file name for single-file runs and `sysctl` for multi-file runs.
 
 ## Development
 
